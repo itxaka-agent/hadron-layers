@@ -197,3 +197,26 @@ if ! (
 fi
 
 echo 'updatecli release-asset sources pass'
+
+# A pull request builds only the layers it touches. Wrongly skipping a layer
+# merges unbuilt code, so pin the rules: a layer directory picks that layer, a
+# shared file picks all of them, and a docs-only change picks none.
+picker="$workflows/changed-layers.sh"
+layers=(drbd git tailscale zfs)
+
+pick() { printf '%s\n' "$1" | "$picker" "${layers[@]}"; }
+
+[[ $(pick 'drbd/Dockerfile') == '["drbd"]' ]]
+[[ $(pick $'drbd/Dockerfile\nzfs/Dockerfile') == '["drbd","zfs"]' ]]
+[[ $(pick 'docker-bake.hcl') == '["drbd","git","tailscale","zfs"]' ]]
+[[ $(pick 'publishing.yaml') == '["drbd","git","tailscale","zfs"]' ]]
+[[ $(pick '.github/workflows/build.yml') == '["drbd","git","tailscale","zfs"]' ]]
+[[ $(pick $'README.md\nsite/index.md\nupdatecli.d/drbd.yaml') == '[]' ]]
+# "git" must not match "gitea/" or a file named git.
+[[ $(pick 'gitea/Dockerfile') == '[]' ]]
+[[ $(pick 'git.md') == '[]' ]]
+
+# An empty matrix must skip the build job, not fail it.
+grep -q "needs.discover.outputs.matrix != '\[\]'" "$workflow"
+
+echo 'pull request layer selection pass'

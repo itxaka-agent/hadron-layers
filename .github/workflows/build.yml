@@ -24,13 +24,16 @@ permissions:
   packages: write
 
 jobs:
-  # Auto-discover layer directories. Every layer is built on every run — the
-  # per-layer GHA cache (scope=<layer>, mode=max) short-circuits work when a
-  # layer's inputs are unchanged, so change-detection at the workflow level
-  # would only duplicate what BuildKit already does.
+  # Auto-discover layer directories. Pushes to main, tags and manual runs build
+  # every layer. A pull request builds only the layers it touches (see
+  # changed-layers.sh): the GHA cache does not make an untouched layer cheap, a
+  # one-layer bump rebuilt all of them for 15 minutes on two 32-cpu runners.
   discover:
     name: Discover layers
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       matrix: ${{ steps.discover.outputs.matrix }}
       sysext_skip_layers: ${{ steps.settings.outputs.sysext_skip_layers }}
@@ -54,13 +57,29 @@ jobs:
 
       - name: Enumerate layer directories
         id: discover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           # Convention: every top-level directory with a Dockerfile is a layer,
           # and the bake target name matches the directory name.
-          MATRIX=$(find . -mindepth 2 -maxdepth 2 -name "Dockerfile" -not -path '*/.*/*' \
+          ALL_LAYERS=$(find . -mindepth 2 -maxdepth 2 -name "Dockerfile" -not -path '*/.*/*' \
             | sed 's|^\./||; s|/Dockerfile$||' \
-            | sort \
-            | jq -R -s -c 'split("\n") | map(select(length > 0))')
+            | sort)
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            # The API lists the files without needing the history, so this also
+            # works for a pull request from a fork.
+            CHANGED=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" \
+              --paginate --jq '.[].filename')
+            echo "Changed files:"
+            echo "$CHANGED"
+            # shellcheck disable=SC2086
+            MATRIX=$(./.github/workflows/changed-layers.sh $ALL_LAYERS <<<"$CHANGED")
+          else
+            MATRIX=$(jq -R -s -c 'split("\n") | map(select(length > 0))' <<<"$ALL_LAYERS")
+          fi
           echo "Layers: $MATRIX"
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
 
@@ -78,6 +97,9 @@ jobs:
     name: Build ${{ matrix.layer }} (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     needs: discover
+    # A pull request that touches no layer (docs, site, updatecli) has an empty
+    # matrix, which GitHub refuses to run, so skip the job instead.
+    if: needs.discover.outputs.matrix != '[]'
     strategy:
       fail-fast: false
       matrix:
